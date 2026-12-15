@@ -221,7 +221,11 @@ class AtlBoeSpider(CityScrapersSpider):
             return None, f"HTTP {r.status_code} (Cloudflare challenge)"
         if r.status_code != 200:
             return None, f"HTTP {r.status_code}"
-        return HtmlResponse(url=url, body=r.content, encoding="utf-8"), None
+        response = HtmlResponse(url=url, body=r.content, encoding="utf-8")
+        # An empty month still renders day cells
+        if not response.css(".fsCalendarDaybox"):
+            return None, "no calendar grid"
+        return response, None
 
     def _calendar_events(self, response):
         """The events of a month, without all-day events (holidays and breaks,

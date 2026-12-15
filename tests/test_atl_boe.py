@@ -306,7 +306,9 @@ def _fake_session(*responses):
 challenge = MagicMock(
     status_code=403, text="<title>Just a moment...</title>", content=b""
 )
-ok = MagicMock(status_code=200, text="<html></html>", content=b"<html></html>")
+grid = b'<div class="fsCalendarDaybox"></div>'
+ok = MagicMock(status_code=200, text=grid.decode(), content=grid)
+no_grid = MagicMock(status_code=200, text="<html></html>", content=b"<html></html>")
 
 
 def _no_wait_spider(**kwargs):
@@ -324,6 +326,15 @@ def test_cloudflare_challenge_reported():
     errors = _reported_errors(test_spider)
     assert len(errors) == 1
     assert "2 failed request(s); 0 meetings parsed" in str(errors[0])
+
+
+def test_month_without_grid_retried_and_counted():
+    test_spider = _no_wait_spider()
+    test_spider._session = _fake_session(no_grid, no_grid, no_grid)
+    with patch("city_scrapers.spiders.atl_boe.time.sleep"):
+        assert test_spider._cloudflare_get(calendar_url) is None
+    assert test_spider._session.get.call_count == 3
+    assert test_spider._failed_requests == 1
 
 
 def test_challenge_retried():

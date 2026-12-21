@@ -182,10 +182,11 @@ def test_merged_status(merged_item):
 
 
 def test_event_only_meeting(event_only_item):
-    assert event_only_item["title"] == "Board of Commissioners Regular Business Meeting"
+    # Takes the title PrimeGov used for its latest regular meeting, so its id
+    # won't change when PrimeGov lists it
+    assert event_only_item["title"] == "Regular Business Meeting"
     assert event_only_item["id"] == (
-        "atl_clayton_co_boc/202605051800/x/"
-        "board_of_commissioners_regular_business_meeting"
+        "atl_clayton_co_boc/202605051800/x/regular_business_meeting"
     )
     assert event_only_item["location"] == BOARD_ROOM
     assert event_only_item["source"] == EVENT_PAGE.format(day="2026-05-05")
@@ -314,7 +315,7 @@ def notice_items():
 
 def test_cancelled_event_without_primegov_meeting_is_added(notice_items):
     (cancelled,) = [i for i in notice_items if i["start"].day == 21]
-    assert cancelled["title"] == "Board of Commissioners Regular Business Meeting"
+    assert cancelled["title"] == "Board of Commissioners - Regular Business Meeting"
     assert cancelled["status"] == "cancelled"
     assert cancelled["start"] == datetime(2025, 1, 21, 18, 0)
     assert cancelled["id"] == (
@@ -461,10 +462,14 @@ def reported_errors(spider):
     ]
 
 
-def closed_spider(failed_requests=0, meetings_parsed=0, reason="finished"):
-    """A spider with a mock crawler, closed after a run with these counts."""
+def closed_spider(
+    failed_requests=0, meetings_parsed=0, reason="finished", guard_tripped=None
+):
+    """A spider with a mock crawler, closed after a run with these counts.
+    `guard_tripped` is the value of core's diff_guard/tripped stat."""
     spider = AtlClaytonCoBocSpider()
     spider.crawler = MagicMock()
+    spider.crawler.stats.get_value.return_value = guard_tripped
     spider._failed_requests = failed_requests
     spider._meetings_parsed = meetings_parsed
     spider._on_spider_closed(spider, reason)
@@ -487,6 +492,13 @@ def test_blocked_run_reports_one_error():
         "atl_clayton_co_boc: 1 failed request(s); 0 meetings parsed "
         "(finish_reason=finished, meetings=0)"
     )
+
+
+def test_run_already_reported_by_the_diff_guard_is_not_reported_twice():
+    """In production core's diff guard sends its own spider_error for a run
+    with no meetings and sets the diff_guard/tripped stat."""
+    spider = closed_spider(failed_requests=1, guard_tripped=1)
+    assert reported_errors(spider) == []
 
 
 def test_good_run_reports_nothing():
@@ -578,7 +590,7 @@ def test_wp_merged_meeting(wp_items):
 
 def test_wp_cancelled_event_without_venue(wp_items):
     (cancelled,) = [i for i in wp_items if i["start"].month == 1]
-    assert cancelled["title"] == "Board of Commissioners Regular Business Meeting"
+    assert cancelled["title"] == "Board of Commissioners - Regular Business Meeting"
     assert cancelled["status"] == "cancelled"
     assert cancelled["location"] == TBD
     assert cancelled["source"].endswith("regular-business-meeting-cancelled-2/")
@@ -625,8 +637,18 @@ def test_sucuri_cookie_is_read_from_the_challenge(var):
 @pytest.mark.parametrize(
     "text", ["<html>Hi</html>", "sucuri_cloudproxy_js='',S='!!!!'", ""]
 )
-def test_sucuri_cookie_ignores_other_pages(text):
-    assert AtlClaytonCoBocSpider()._sucuri_cookie(text) is None
+def test_sucuri_cookie_ignores_other_pages(text, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert AtlClaytonCoBocSpider()._sucuri_cookie(text) is None
+    assert "Sucuri script" in caplog.text
+
+
+def test_sucuri_script_in_an_unknown_format_is_logged(caplog):
+    script = base64.b64encode(b"alert(1)").decode()
+    text = f"sucuri_cloudproxy_js='',S='{script}'"
+    with caplog.at_level(logging.WARNING):
+        assert AtlClaytonCoBocSpider()._sucuri_cookie(text) is None
+    assert "unknown cookie format" in caplog.text
 
 
 @freeze_time("2026-04-27")
@@ -677,6 +699,18 @@ def test_wp_failed_second_page_yields_no_meetings(caplog):
     assert spider._meetings_parsed == 0
 
 
+def test_wp_window_is_fixed_for_the_whole_crawl():
+    """A crawl that crosses New Year's Eve keeps the window of its first
+    request, so page 2 doesn't start a year later and skip events."""
+    spider = AtlClaytonCoBocSpider()
+    with freeze_time("2026-12-31 23:59:00"):
+        first = spider._wp_events_request(1)
+    with freeze_time("2027-01-01 00:01:00"):
+        second = spider._wp_events_request(2)
+    assert first.url == WP_URL.format(page=1)
+    assert second.url == WP_URL.format(page=2)
+
+
 def test_wp_unparseable_start_is_skipped(caplog):
     spider = AtlClaytonCoBocSpider()
     with caplog.at_level(logging.WARNING):
@@ -704,3 +738,79 @@ def test_browser_user_agent():
 def test_cookies_are_enabled_for_the_sucuri_token():
     # The project default is COOKIES_ENABLED False, which drops the token
     assert AtlClaytonCoBocSpider.custom_settings["COOKIES_ENABLED"] is True
+
+
+def merge_events(primary_rows, events):
+    spider = AtlClaytonCoBocSpider()
+    with freeze_time("2026-04-27"):
+        spider._add_primary_meetings(json_response(primary_rows))
+        return list(spider._parse_wp_events(wp_response(events), page=1))
+
+
+def regular(event_id, start, title="Board of Commissioners Regular Business Meeting"):
+    return wp_event(event_id, start, title, WP_VENUE, EVENT_PAGE.format(day=start))
+
+
+def test_calendar_only_meeting_gets_the_id_primegov_will_give_it():
+    """A calendar-only meeting is titled like PrimeGov's latest regular
+    meeting, so once PrimeGov lists it the id is the same."""
+    row = {"title": "Regular Business Meeting", "date": "Jan 06, 2026"}
+    row["time"] = "06:00 PM"
+    calendar_only = merge_events([row], [regular(1, "2026-02-03 18:00:00")])[1]
+    listed = merge_events(
+        [row, {**row, "date": "Feb 03, 2026"}], [regular(1, "2026-02-03 18:00:00")]
+    )[1]
+    assert calendar_only["id"] == listed["id"]
+    assert calendar_only["title"] == listed["title"] == "Regular Business Meeting"
+
+
+def test_calendar_only_meeting_without_primegov_regular_meeting_uses_series_title():
+    (item,) = merge_events([], [regular(1, "2026-02-03 18:00:00")])
+    assert item["title"] == "Board of Commissioners Regular Business Meeting"
+
+
+def test_two_same_day_events_do_not_share_one_meeting():
+    """One PrimeGov meeting takes one event; the other becomes its own
+    meeting and a later event never overwrites an earlier calendar-only one."""
+    row = {"title": "Regular Business Meeting", "date": "Feb 03, 2026"}
+    row["time"] = "06:00 PM"
+    items = merge_events(
+        [row],
+        [
+            regular(1, "2026-02-03 18:00:00"),
+            regular(
+                2,
+                "2026-02-03 20:00:00",
+                "Board of Commissioners Regular Business Meeting Cancelled",
+            ),
+        ],
+    )
+    assert [(i["start"].hour, i["status"]) for i in items] == [
+        (18, PASSED),
+        (20, "cancelled"),
+    ]
+
+
+def test_event_matches_the_closest_meeting_on_its_date():
+    morning = {"title": "Regular Business Meeting", "date": "Feb 03, 2026"}
+    morning["time"] = "09:00 AM"
+    evening = {**morning, "time": "06:00 PM"}
+    items = merge_events(
+        [morning, evening],
+        [
+            regular(
+                1,
+                "2026-02-03 18:00:00",
+                "Board of Commissioners Regular Business Meeting Cancelled",
+            )
+        ],
+    )
+    assert [i["status"] for i in items] == [PASSED, "cancelled"]
+
+
+def test_calendar_event_with_a_duplicate_id_is_skipped(caplog):
+    events = [regular(1, "2026-02-03 18:00:00"), regular(2, "2026-02-03 18:00:00")]
+    with caplog.at_level(logging.WARNING):
+        items = merge_events([], events)
+    assert len(items) == 1
+    assert "duplicate id" in caplog.text

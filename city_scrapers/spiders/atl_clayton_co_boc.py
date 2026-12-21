@@ -80,6 +80,7 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
         self._failed_requests = 0
         self._meetings_parsed = 0
         self._sucuri_tried = False
+        self._wp_window = None
 
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
@@ -137,12 +138,15 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
         return True
 
     def _wp_events_request(self, page):
-        now = datetime.now(self.tzinfo)
+        # One window per crawl, so a run that crosses New Year's Eve doesn't
+        # shift the start between pages and skip events
+        if self._wp_window is None:
+            now = datetime.now(self.tzinfo)
+            self._wp_window = (f"{self._first_year()}-01-01", f"{now.year + 1}-12-31")
+        start_date, end_date = self._wp_window
         return self._request(
             self.wp_events_url.format(
-                start_date=f"{self._first_year()}-01-01",
-                end_date=f"{now.year + 1}-12-31",
-                page=page,
+                start_date=start_date, end_date=end_date, page=page
             ),
             self._parse_wp_events,
             # Let the 307 challenge page reach the callback to read the cookie
@@ -158,13 +162,16 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
         None when the page is not that challenge."""
         match = self.sucuri_script_re.search(text)
         if not match:
+            self.logger.warning("No Sucuri script in the 307 page")
             return None
         try:
             script = base64.b64decode(match.group(1)).decode()
         except (ValueError, UnicodeDecodeError):
+            self.logger.warning("Sucuri script is not valid base64")
             return None
         parts = self.sucuri_cookie_re.search(script)
         if not parts:
+            self.logger.warning("Sucuri script has an unknown cookie format")
             return None
 
         def join(source):
@@ -252,8 +259,10 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
         """Add each calendar event's location, description and source to the
         PrimeGov meeting with the same date and title. PrimeGov keeps the
         title, start and links, so ids don't change; its 2023 and 2025 times
-        are 2 hours earlier than the calendar's, so start times aren't
-        compared. An event with no PrimeGov match is added as its own
+        are 2 hours earlier than the calendar's, so start times only choose
+        between meetings on the same date. A PrimeGov meeting takes one event
+        at most, and only PrimeGov meetings are matched, never calendar-only
+        ones added in this loop. An event with no match is added as its own
         meeting. A cancelled event cancels the meeting it matches."""
         events = sorted(
             (
@@ -264,29 +273,46 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
             key=lambda e: e["start"],
         )
         title_key = self._title_key(self.events_title)
+        primegov = list(self._meetings)
+        taken = set()
+        calendar_title = self._calendar_title(primegov)
         for event in events:
             matches = [
                 m
-                for m in self._meetings
-                if m["start"].date() == event["start"].date()
+                for m in primegov
+                if m["id"] not in taken
+                and m["start"].date() == event["start"].date()
                 and self._title_key(m["title"]) == title_key
             ]
-            if len(matches) > 1:
-                self.logger.warning(
-                    "%d PrimeGov meetings match the calendar event on %s; "
-                    "using the first",
-                    len(matches),
-                    event["start"].date(),
-                )
             if matches:
-                self._apply_event(matches[0], event)
-                self._apply_event_status(matches[0], event)
-            else:
-                self._meetings.append(self._parse_event_meeting(event))
+                match = min(matches, key=lambda m: abs(m["start"] - event["start"]))
+                taken.add(match["id"])
+                self._apply_event(match, event)
+                self._apply_event_status(match, event)
+                continue
+            meeting = self._parse_event_meeting(event, calendar_title)
+            if any(m["id"] == meeting["id"] for m in self._meetings):
+                self.logger.warning(
+                    "Skipping calendar event with a duplicate id: %s", meeting["id"]
+                )
+                continue
+            self._meetings.append(meeting)
 
         for meeting in self._meetings:
             self._meetings_parsed += 1
             yield meeting
+
+    def _calendar_title(self, primegov):
+        """Title for a meeting that is only on the calendar: the one PrimeGov
+        used for its latest regular meeting, so when PrimeGov lists this
+        meeting later it gets the same id instead of replacing it (PrimeGov
+        wrote 'Board of Commissioners - Regular Business Meeting' until 2025
+        and 'Regular Business Meeting' in 2026)."""
+        title_key = self._title_key(self.events_title)
+        regular = [m for m in primegov if self._title_key(m["title"]) == title_key]
+        if not regular:
+            return self.events_title
+        return max(regular, key=lambda m: m["start"])["title"]
 
     def _title_key(self, title):
         """'Board of Commissioners - Regular Business Meeting' and
@@ -312,9 +338,9 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
         meeting["description"] = event["description"]
         meeting["source"] = event["url"] or self.source_url
 
-    def _parse_event_meeting(self, event):
+    def _parse_event_meeting(self, event, title):
         meeting = Meeting(
-            title=self.events_title,
+            title=title,
             description="",
             classification=BOARD,
             start=event["start"],
@@ -354,6 +380,11 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
         if reason == "finished" and self._meetings_parsed == 0:
             problems.append("0 meetings parsed")
         if not problems:
+            return
+        # Core's diff guard already sent spider_error for this run (it keeps the
+        # previous feed when a run yields nothing), so don't send a second one
+        if self.crawler.stats.get_value("diff_guard/tripped"):
+            self.logger.info("Diff guard already reported this run: %s", problems)
             return
         self._report_error(
             AtlClaytonCoBocSourceError(

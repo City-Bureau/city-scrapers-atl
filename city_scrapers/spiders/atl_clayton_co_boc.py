@@ -1,7 +1,7 @@
 import base64
 import html
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import scrapy
@@ -41,6 +41,8 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
     lookback_years = 3
 
     tbd_location = {"name": "TBD", "address": ""}
+    early_start_years = (2023, 2025)
+    early_start_shift = timedelta(hours=2)
     time_notes = "For meeting's details, please refer to the source URL."
 
     title_noise_re = re.compile(r"board of commissioners|[^a-z]+")
@@ -258,9 +260,9 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
     def _merge_meetings(self):
         """Add each calendar event's location, description and source to the
         PrimeGov meeting with the same date and title. PrimeGov keeps the
-        title, start and links, so ids don't change; its 2023 and 2025 times
-        are 2 hours earlier than the calendar's, so start times only choose
-        between meetings on the same date. A PrimeGov meeting takes one event
+        title, start and links; its 2023 and 2025 times are corrected in
+        _parse_start, and start times only choose between meetings on the
+        same date. A PrimeGov meeting takes one event
         at most, and only PrimeGov meetings are matched, never calendar-only
         ones added in this loop. An event with no match is added as its own
         meeting. A cancelled event cancels the meeting it matches."""
@@ -439,7 +441,11 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
         return {"name": name, "address": ""} if name else dict(self.tbd_location)
 
     def _parse_start(self, item):
-        """Parse start datetime as a naive datetime object."""
+        """Parse start datetime as a naive datetime object. PrimeGov lists
+        2023 and 2025 meetings 2 hours earlier than the county's agendas and
+        calendar (e.g. regular meetings at 4:00 PM, held at 6:00 PM), so those
+        years are shifted before the id is built (manager request, 2026-12-23).
+        """
         date = item.get("date", "")
         time = item.get("time", "")
         parsed_start = None
@@ -451,6 +457,8 @@ class AtlClaytonCoBocSpider(CityScrapersSpider):
                 parsed_start = dateparser(date)
         except (ValueError, OverflowError):
             self.logger.warning("Could not parse PrimeGov start %r %r", date, time)
+        if parsed_start and parsed_start.year in self.early_start_years:
+            parsed_start += self.early_start_shift
         return parsed_start
 
     def _parse_links(self, item):

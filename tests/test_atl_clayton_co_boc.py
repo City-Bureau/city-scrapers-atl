@@ -218,7 +218,8 @@ def test_ids_are_unique(parsed_items):
 @pytest.fixture(scope="module")
 def shifted_items():
     """PrimeGov lists 2025 meetings 2 hours earlier than the calendar
-    (Mar 4, 2025: 4:00 PM vs 6:00 PM); they still merge, by date and title."""
+    (Mar 4, 2025: 4:00 PM vs 6:00 PM); the spider corrects that, and they
+    merge by date and title."""
     spider = AtlClaytonCoBocSpider()
     primary = json_response(
         [
@@ -252,9 +253,9 @@ def shifted_items():
 def test_shifted_time_merges_into_primegov_meeting(shifted_items):
     assert len(shifted_items) == 2
     special, regular = shifted_items
-    assert regular["start"] == datetime(2025, 3, 4, 16, 0)
+    assert regular["start"] == datetime(2025, 3, 4, 18, 0)
     assert regular["id"] == (
-        "atl_clayton_co_boc/202503041600/x/"
+        "atl_clayton_co_boc/202503041800/x/"
         "board_of_commissioners_regular_business_meeting"
     )
     assert regular["location"] == BOARD_ROOM
@@ -332,7 +333,7 @@ def test_cancelled_event_cancels_its_primegov_meeting(notice_items):
     # Title, start and id stay PrimeGov's
     assert march["title"] == "Board of Commissioners - Regular Business Meeting"
     assert march["id"] == (
-        "atl_clayton_co_boc/202503041600/x/"
+        "atl_clayton_co_boc/202503041800/x/"
         "board_of_commissioners_regular_business_meeting"
     )
 
@@ -572,10 +573,10 @@ def test_wp_only_regular_meetings_are_used(wp_items):
 
 def test_wp_merged_meeting(wp_items):
     (merged,) = [i for i in wp_items if i["start"].month == 2]
-    # Title, start and id stay PrimeGov's
-    assert merged["start"] == datetime(2025, 2, 4, 16, 0)
+    # Title and links stay PrimeGov's; the start is PrimeGov's, corrected
+    assert merged["start"] == datetime(2025, 2, 4, 18, 0)
     assert merged["id"] == (
-        "atl_clayton_co_boc/202502041600/x/"
+        "atl_clayton_co_boc/202502041800/x/"
         "board_of_commissioners_regular_business_meeting"
     )
     assert merged["location"] == BOARD_ROOM
@@ -814,3 +815,34 @@ def test_calendar_event_with_a_duplicate_id_is_skipped(caplog):
         items = merge_events([], events)
     assert len(items) == 1
     assert "duplicate id" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "date,time,expected",
+    [
+        # PrimeGov's 2023 and 2025 times are 2 hours early, for every type
+        ("Feb 07, 2023", "04:30 PM", datetime(2023, 2, 7, 18, 30)),
+        ("Mar 04, 2025", "04:00 PM", datetime(2025, 3, 4, 18, 0)),
+        ("Apr 30, 2025", "07:00 AM", datetime(2025, 4, 30, 9, 0)),
+        # 2024 and 2026 are right as listed
+        ("Feb 06, 2024", "06:00 PM", datetime(2024, 2, 6, 18, 0)),
+        ("Jan 06, 2026", "06:00 PM", datetime(2026, 1, 6, 18, 0)),
+    ],
+)
+def test_primegov_start_is_corrected_for_2023_and_2025(date, time, expected):
+    spider = AtlClaytonCoBocSpider()
+    assert spider._parse_start({"date": date, "time": time}) == expected
+
+
+def test_corrected_start_builds_the_id():
+    meeting = AtlClaytonCoBocSpider()._parse_meeting(
+        {
+            "title": "Clayton Performance Review",
+            "date": "Apr 30, 2025",
+            "time": "07:00 AM",
+        }
+    )
+    assert meeting["start"] == datetime(2025, 4, 30, 9, 0)
+    assert meeting["id"] == (
+        "atl_clayton_co_boc/202504300900/x/clayton_performance_review"
+    )
